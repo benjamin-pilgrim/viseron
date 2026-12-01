@@ -25,14 +25,6 @@ def recording_run_id(path: str) -> str | None:
     return name if is_run_directory(name) else None
 
 
-def segment_init_files(path: str, init_hash: str | None) -> list[str]:
-    """List the init files that must accompany a segment during promotion."""
-    names = [f"init-{init_hash}.mp4" if init_hash else "init.mp4"]
-    if recording_run_id(path) and init_hash:
-        names.append("init.mp4")
-    return names
-
-
 def remove_finished_run_metadata(directory: str) -> bool:
     """Remove metadata-only output after the caller has proved its encoder stopped.
 
@@ -46,10 +38,7 @@ def remove_finished_run_metadata(directory: str) -> bool:
         if any(
             entry.is_symlink()
             or not entry.is_file()
-            or (
-                entry.name not in {"init.mp4", "index.m3u8"}
-                and re.fullmatch(r"init-[0-9a-f]{64}\.mp4", entry.name) is None
-            )
+            or entry.name not in {"init.mp4", "index.m3u8"}
             for entry in entries
         ):
             return False

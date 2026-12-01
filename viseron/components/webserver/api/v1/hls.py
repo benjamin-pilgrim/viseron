@@ -6,7 +6,6 @@ import datetime
 import logging
 import os
 import stat
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -43,7 +42,11 @@ from viseron.domains.camera.fragmenter import (
     generate_playlist,
     get_available_timespans,
 )
-from viseron.domains.camera.recording_run import recording_run_id
+from viseron.domains.camera.recording_run import (
+    RUN_PATTERN,
+    is_run_directory,
+    recording_run_id,
+)
 from viseron.helpers import client_current_datetime, daterange_to_utc, utcnow
 from viseron.helpers.fixed_size_dict import FixedSizeDict
 
@@ -62,7 +65,6 @@ class EventSpansRunsError(ValueError):
 
 LOGGER = logging.getLogger(__name__)
 HLS_SEGMENT_RESPONSE_WARN_SECONDS = 0.05
-HLS_INIT_HASH_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 
 
 def count_files_removed(
@@ -176,7 +178,7 @@ class HlsAPIHandler(BaseAPIHandler):
         {
             "path_pattern": (
                 r"/hls/init/(?P<camera_identifier>[A-Za-z0-9_]+)/"
-                r"(?P<init_hash>[a-f0-9]{64}).mp4"
+                rf"runs/(?P<run_id>{RUN_PATTERN.pattern.removeprefix('^').removesuffix('$')})/init.mp4"
             ),
             "supported_methods": ["GET"],
             "method": "get_hls_init_file",
@@ -318,8 +320,8 @@ class HlsAPIHandler(BaseAPIHandler):
         )
         await self.response_success(response={"timespans": timespans})
 
-    async def get_hls_init_file(self, camera_identifier: str, init_hash: str):
-        """Get a hash-addressed HLS init file for a camera."""
+    async def get_hls_init_file(self, camera_identifier: str, run_id: str):
+        """Get the immutable init for an indexed camera run."""
         if not await authorize_file_request(self, camera_identifier, failed=True):
             return
 
@@ -331,22 +333,22 @@ class HlsAPIHandler(BaseAPIHandler):
             )
             return
 
-        if not HLS_INIT_HASH_PATTERN.match(init_hash):
-            self.response_error(HTTPStatus.BAD_REQUEST, reason="Invalid init hash")
+        if not is_run_directory(run_id):
+            self.response_error(HTTPStatus.BAD_REQUEST, reason="Invalid recorder run")
             return
 
         init_file = await self.run_in_executor(
-            _get_hashed_init_file,
+            _get_run_init_file,
             self._get_session,
             self._storage,
             camera_identifier,
-            init_hash,
+            run_id,
         )
         if init_file is None:
             LOGGER.warning(
-                "Returning 404 for missing HLS init file (camera=%s, init_hash=%s)",
+                "Returning 404 for missing HLS init file (camera=%s, run=%s)",
                 camera_identifier,
-                init_hash,
+                run_id,
             )
             self.response_error(HTTPStatus.NOT_FOUND, reason="Init file not found")
             return
@@ -391,14 +393,16 @@ class HlsAPIHandler(BaseAPIHandler):
         )
 
 
-def _get_hashed_init_file(
+def _get_run_init_file(
     get_session: Callable[[], Session],
     storage: Storage,
     camera_identifier: str,
-    init_hash: str,
+    run_id: str,
 ) -> ResolvedFile | None:
-    """Get a hash-addressed HLS init sidecar referenced by available segments."""
-    init_filename = f"init-{init_hash}.mp4"
+    """Resolve a run init through its available configured segment locations."""
+    if not is_run_directory(run_id):
+        return None
+    init_filename = "init.mp4"
     with get_session() as session:
         stmt = (
             select(FileLocations.directory)
@@ -406,7 +410,7 @@ def _get_hashed_init_file(
             .where(Files.camera_identifier == camera_identifier)
             .where(Files.category == TIER_CATEGORY_RECORDER)
             .where(Files.subcategory == TIER_SUBCATEGORY_SEGMENTS)
-            .where(Files.hls_init_hash == init_hash)
+            .where(FileLocations.directory.endswith("/" + run_id, autoescape=True))
             .where(FileLocations.state == FileLocationState.AVAILABLE.value)
             .group_by(FileLocations.directory)
             .order_by(func.min(FileLocations.tier_id), FileLocations.directory)
@@ -504,13 +508,13 @@ def _legacy_init_file_url(
     return f"{subpath}/api/v1/hls/init/{camera.identifier}/{tier_id}.mp4"
 
 
-def _hashed_init_file_url(
+def _run_init_file_url(
     camera: AbstractCamera | FailedCamera,
     subpath: str,
-    init_hash: str,
+    run_id: str,
 ) -> str:
-    """Return logical hash-addressed HLS init file URL."""
-    return f"{subpath}/api/v1/hls/init/{camera.identifier}/{init_hash}.mp4"
+    """Return a tier-independent URL for the immutable run init."""
+    return f"{subpath}/api/v1/hls/init/{camera.identifier}/runs/{run_id}/init.mp4"
 
 
 def _legacy_init_tiers(
@@ -519,7 +523,7 @@ def _legacy_init_tiers(
 ) -> dict[int, int] | None:
     """Map recorded legacy tiers to configured init routes."""
     legacy_tier_ids = {
-        file.tier_id for file in files if not getattr(file, "hls_init_hash", None)
+        file.tier_id for file in files if not recording_run_id(file.path)
     }
     tiers = {}
     fallback = None
@@ -598,8 +602,8 @@ def files_to_fragments(
             f"{subpath}/file/{file.camera_identifier}/{file.file_key:x}",
             file.duration,
             file.orig_ctime,
-            _hashed_init_file_url(camera, subpath, file.hls_init_hash)
-            if getattr(file, "hls_init_hash", None)
+            _run_init_file_url(camera, subpath, recording_run_id(file.path))
+            if recording_run_id(file.path)
             else _legacy_init_file_url(
                 camera, subpath, legacy_init_tiers[file.tier_id]
             ),

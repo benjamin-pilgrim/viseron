@@ -187,9 +187,7 @@ def recover_recording_thumbnail(
             file.path,
             file.duration,
             file.orig_ctime,
-            os.path.join(os.path.dirname(file.path), f"init-{file.hls_init_hash}.mp4")
-            if isinstance(getattr(file, "hls_init_hash", None), str)
-            else None,
+            os.path.join(os.path.dirname(file.path), "init.mp4"),
         )
         for file in files
     ]

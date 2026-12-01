@@ -114,8 +114,9 @@ Run names contain a UTC start timestamp and a random suffix. Stored footage uses
 ```
 
 The matching init is copied and verified before its segments are promoted.
-Hash-addressed init sidecars remain alongside the run init for HLS compatibility.
-Existing flat recordings remain readable. GStreamer retains its existing layout.
+Each run has one immutable `init.mp4`; changing its bytes within a run is rejected.
+Playback URLs identify the camera and run and remain valid through tier moves.
+GStreamer retains its existing flat layout.
 The stored run does not need a persistent playlist: Viseron generates playback
 playlists from the database when requested.
 
@@ -157,6 +158,13 @@ new recordings. Logical recording metadata and copies on other tiers are retaine
 Filesystem I/O errors and an unavailable tier do not establish that a file is
 missing. This check does not enumerate the NAS archive. RAM-only footage lost at
 reboot cannot be recovered by database reconciliation.
+
+When upgrading an installation that stores init hashes, convert historical
+segments with different init associations into separate runs first. The database
+upgrade requires the matching run init files to be accessible and refuses to drop
+an association that does not match `init.mp4`. Keep a pre-upgrade database backup
+until playback has been verified; returning to the previous image requires that
+backup because the upgrade removes the old hash metadata.
 
 ### Percentage limits and promotion batches
 

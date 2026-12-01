@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import datetime
 import errno
-import hashlib
 import json
 import logging
 import os
@@ -70,7 +69,6 @@ def _get_mp4_files_to_fragment(path: str) -> list[str]:
         if file.suffix in (".mp4", ".m4s")
         and file.is_file()
         and file.name != "init.mp4"
-        and not file.name.startswith("init-")
     ]
     files_in_use = ["init.mp4"]
     for process in psutil.process_iter():
@@ -435,7 +433,6 @@ class FragmenterWork(ChildProcessWork):
         path: str,
         orig_ctime: datetime.datetime,
         duration: float | None,
-        init_hash: str | None = None,
     ) -> bool:
         """Stage metadata in the parent and wait for this request's acknowledgement."""
         request_id = time.monotonic_ns()
@@ -445,7 +442,6 @@ class FragmenterWork(ChildProcessWork):
                 "path": path,
                 "orig_ctime": orig_ctime,
                 "duration": duration,
-                "hls_init_hash": init_hash,
                 "metadata_request": request_id,
             }
         )
@@ -470,29 +466,23 @@ class FragmenterWork(ChildProcessWork):
         else:
             self._logger.debug("Retaining fragment %s: %s", path, error)
 
-    def _publish_init(self, init_src: str, dst: str) -> str:
-        """Publish immutable run init bytes before making any segment visible."""
+    def _publish_init(self, init_src: str, dst: str) -> None:
+        """Publish one immutable init per recorder run before its segments."""
         with open(init_src, "rb") as init:
             init_bytes = init.read()
-        init_hash = hashlib.sha256(init_bytes).hexdigest()
         destination_dir = os.path.dirname(dst)
         os.makedirs(destination_dir, exist_ok=True)
-        sidecar = os.path.join(destination_dir, f"init-{init_hash}.mp4")
-        if not os.path.isfile(sidecar):
-            # Publish exactly the bytes that were hashed, even if the encoder
-            # replaces its mutable init.mp4 while remounting or restarting.
-            with tempfile.NamedTemporaryFile(dir=self.temp_segments_folder) as staged:
-                staged.write(init_bytes)
-                staged.flush()
-                copy_file_atomic(staged.name, sidecar)
         plain_init = os.path.join(destination_dir, "init.mp4")
         if recording_run_id(dst) and os.path.exists(plain_init):
             with open(plain_init, "rb") as saved:
                 if saved.read() != init_bytes:
                     raise ValueError("Recorder run init changed")
-        else:
-            copy_file_atomic(sidecar, plain_init)
-        return init_hash
+            return
+        # Publish the bytes we inspected, even if the writer replaces its input.
+        with tempfile.NamedTemporaryFile(dir=self.temp_segments_folder) as staged:
+            staged.write(init_bytes)
+            staged.flush()
+            copy_file_atomic(staged.name, plain_init)
 
     def _publish_segment(
         self,
@@ -505,9 +495,9 @@ class FragmenterWork(ChildProcessWork):
         """Publish a segment only after its init and metadata are ready."""
         try:
             _validate_fragment(src)
-            init_hash = self._publish_init(init_src, dst)
+            self._publish_init(init_src, dst)
 
-            if not self._send_files_metadata(dst, orig_ctime, duration, init_hash):
+            if not self._send_files_metadata(dst, orig_ctime, duration):
                 return False
             try:
                 result = move_file_atomic(src, dst)

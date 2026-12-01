@@ -94,7 +94,13 @@ def test_recover_recording_thumbnail_extracts_from_fragments(
     mock_get_fragments.assert_called_once_with(1, 10, storage.get_session)
     mock_extract.assert_called_once_with(
         camera,
-        Fragment("1.m4s", "/segments/test/1.m4s", 5.0, fragment_time),
+        Fragment(
+            "1.m4s",
+            "/segments/test/1.m4s",
+            5.0,
+            fragment_time,
+            "/segments/test/init.mp4",
+        ),
         expected_path,
     )
     mock_upsert.assert_called_once_with(

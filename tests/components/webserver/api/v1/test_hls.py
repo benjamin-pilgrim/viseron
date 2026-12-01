@@ -514,13 +514,15 @@ class TestHlsApiHandler(TestAppBaseNoAuth, BaseTestWithRecordings):
             assert b'/api/v1/hls/init/test/0.mp4"' in migrated.body
             assert self.fetch("/api/v1/hls/init/test/0.mp4").body == b"legacy init"
 
-    def test_hashed_init_tries_each_media_directory_once(self) -> None:
+    def test_run_init_tries_each_media_directory_once(self) -> None:
         """An unavailable share costs one init lookup even with many segment rows."""
         roots = self._tier_roots
         primary = roots[0] / "segments" / "test"
         archive = roots[1] / "segments" / "test"
-        init_hash = "a" * 64
-        filename = f"init-{init_hash}.mp4"
+        run_id = "20261201T000000.000000Z-123456789abc"
+        primary = primary / run_id
+        archive = archive / run_id
+        filename = "init.mp4"
         archive.mkdir(parents=True)
         (archive / filename).write_bytes(b"archive init")
         with self._get_db_session() as session:
@@ -528,9 +530,10 @@ class TestHlsApiHandler(TestAppBaseNoAuth, BaseTestWithRecordings):
                 select(Files).where(Files.camera_identifier == "test")
             ).all()
             for index, file in enumerate(test_files):
-                file.hls_init_hash = init_hash
                 tier_id = int(index == len(test_files) - 1)
                 directory = archive if tier_id else primary
+                file.path = str(directory / file.filename)
+                file.directory = str(directory)
                 session.execute(
                     update(FileLocations)
                     .where(FileLocations.file_id == file.id)
@@ -566,7 +569,19 @@ class TestHlsApiHandler(TestAppBaseNoAuth, BaseTestWithRecordings):
                 side_effect=getsize,
             ),
         ):
-            response = self.fetch(f"/api/v1/hls/init/test/{init_hash}.mp4")
+            playlist = self.fetch("/api/v1/hls/test/1/index.m3u8")
+            assert playlist.code == 200, playlist.body
+            assert (
+                f'/api/v1/hls/init/test/runs/{run_id}/init.mp4"'.encode()
+                in playlist.body
+            )
+            response = self.fetch(f"/api/v1/hls/init/test/runs/{run_id}/init.mp4")
+            assert (
+                self.fetch(
+                    "/api/v1/hls/init/test/runs/20261201T000001.000000Z-123456789abc/init.mp4"
+                ).code
+                == 404
+            )
 
         assert response.code == 200
         assert response.body == b"archive init"

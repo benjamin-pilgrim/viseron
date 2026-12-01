@@ -164,7 +164,6 @@ class Fragmenter:
         if camera.temp_timelapse_folder is not None:
             os.makedirs(camera.temp_timelapse_folder, exist_ok=True)
         self._storage.ignore_file("init.mp4")
-        self._storage.ignore_file("init-*.mp4")
 
         self._log_pipe_ffmpeg = LogPipe(
             logging.getLogger(f"{self.__module__}.{camera.identifier}.ffmpeg"),
@@ -233,7 +232,6 @@ class Fragmenter:
         self._storage.temporary_files_meta[item["path"]] = FilesMeta(
             orig_ctime=item["orig_ctime"],
             duration=item["duration"],
-            hls_init_hash=item.get("hls_init_hash"),
         )
 
     def _fragment_command(self) -> None:

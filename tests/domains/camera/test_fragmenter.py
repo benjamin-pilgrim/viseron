@@ -518,11 +518,7 @@ class TestFragmenterWork:
         assert os.path.exists(dst) == acknowledge
         assert os.path.exists(src) != acknowledge
         if acknowledge:
-            metadata = self.work.output_queue.put.call_args.args[0]
-            sidecar = os.path.join(
-                self.segments_folder, f"init-{metadata['hls_init_hash']}.mp4"
-            )
-            with open(sidecar, "rb") as file:
+            with open(os.path.join(self.segments_folder, "init.mp4"), "rb") as file:
                 assert file.read() == b"init"
 
 
@@ -1010,3 +1006,43 @@ def test_timelapse_frame_metadata_uses_segment_orig_ctime(
     )
     assert order.mock_calls.index(frame_meta) < order.mock_calls.index(frame_move)
     assert publish.call_args.args[-2] == expected_orig_ctime
+
+
+def test_run_publication_keeps_one_immutable_init(tmp_path):
+    """Publish one init per run and retain footage if its init changes."""
+    run = "20261201T000000.000000Z-123456789abc"
+    spool, storage = tmp_path / "spool", tmp_path / "segments"
+    staging = spool / run
+    staging.mkdir(parents=True)
+    storage.mkdir()
+    init = staging / "init.mp4"
+    init.write_bytes(b"first init")
+    worker = _fragmenter_work(str(spool), str(storage))
+
+    def acknowledge(item):
+        if "metadata_request" in item:
+            worker._metadata_ack.value = item["metadata_request"]
+            worker._worker_event.set()
+
+    worker.output_queue = MagicMock()
+    worker.output_queue.put.side_effect = acknowledge
+    for number in (1, 2):
+        (staging / f"{number}.m4s").write_bytes(VALID_FRAGMENT)
+        (staging / "index.m3u8").write_text(f"#EXTM3U\n#EXTINF:5,\n{number}.m4s\n")
+        worker.work_input({"cmd": "fragment", "run_id": run})
+    destination = storage / run
+    assert sorted(p.name for p in destination.iterdir()) == [
+        "1.m4s",
+        "2.m4s",
+        "init.mp4",
+    ]
+    assert (destination / "1.m4s").read_bytes() == VALID_FRAGMENT
+    init.write_bytes(b"changed init")
+    (staging / "3.m4s").write_bytes(VALID_FRAGMENT)
+    (staging / "index.m3u8").write_text("#EXTM3U\n#EXTINF:5,\n3.m4s\n")
+    worker.work_input({"cmd": "fragment", "run_id": run})
+    assert (destination / "init.mp4").read_bytes() == b"first init"
+    assert not (destination / "3.m4s").exists()
+    assert any(
+        p.is_file() and p.read_bytes() == VALID_FRAGMENT for p in spool.rglob("*")
+    )

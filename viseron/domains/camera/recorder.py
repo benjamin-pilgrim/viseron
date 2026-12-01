@@ -560,9 +560,7 @@ class AbstractRecorder(ABC, RecorderBase):
                 file.orig_ctime,
                 os.path.join(
                     os.path.dirname(file.path),
-                    f"init-{file.hls_init_hash}.mp4"
-                    if getattr(file, "hls_init_hash", None)
-                    else "init.mp4",
+                    "init.mp4",
                 ),
                 recording_run_id(file.path),
             )

@@ -87,7 +87,6 @@ from viseron.components.storage.util import (
     tier_destination_root,
 )
 from viseron.components.webserver.const import COMPONENT as WEBSERVER_COMPONENT
-from viseron.domains.camera.recording_run import segment_init_files
 from viseron.const import (
     CAMERA_SEGMENT_DURATION,
     VISERON_SIGNAL_LAST_WRITE,
@@ -537,7 +536,6 @@ class TierHandler(FileSystemEventHandler):
             event_path,
             orig_ctime=file_meta.orig_ctime if file_meta else utcnow(),
             duration=file_meta.duration if file_meta else None,
-            hls_init_hash=file_meta.hls_init_hash if file_meta else None,
         )
         if upserted_file and upserted_file.created:
             self._vis.dispatch_event(
@@ -1795,7 +1793,6 @@ def move_file(
             file_meta = FilesMeta(
                 orig_ctime=res.orig_ctime,
                 duration=res.duration,
-                hls_init_hash=res.hls_init_hash,
             )
     except NoResultFound as error:
         logger.debug(f"Failed to find metadata for {src}: {error}")
@@ -1842,7 +1839,6 @@ def move_file(
                     size=size,
                     orig_ctime=file_meta.orig_ctime,
                     duration=file_meta.duration,
-                    hls_init_hash=file_meta.hls_init_hash,
                 )
             )
             if _curr_tier_category == TIER_CATEGORY_SNAPSHOTS:
@@ -2045,7 +2041,7 @@ def move_file(
         and os.path.basename(src) != "init.mp4"
         and os.path.dirname(src) != os.path.dirname(dst)
     ):
-        init_copies.extend(segment_init_files(src, file_meta.hls_init_hash))
+        init_copies.append("init.mp4")
         _copy_next_init()
         return
 

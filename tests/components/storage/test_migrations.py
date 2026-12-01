@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
+
+import pytest
 from typing import TYPE_CHECKING
 
 from pytest_alembic.tests import *  # pylint: disable=unused-wildcard-import,wildcard-import # noqa: F401, F403
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 
 if TYPE_CHECKING:
     from pytest_alembic import MigrationContext
@@ -191,3 +194,89 @@ def test_upgrade_preserves_same_named_clips_from_different_dates(
         assert connection.execute(
             text("SELECT file_key FROM files ORDER BY id")
         ).scalars().all() == [101, 102]
+
+
+def test_run_init_upgrade_preserves_file_identity(
+    alembic_runner, alembic_engine, tmp_path
+):
+    """Removing hashes retains a converted recording and its physical location."""
+
+    alembic_runner.migrate_up_to("0d7a91c6e482")
+    directory = tmp_path / "20261201T000000.000000Z-123456789abc"
+    directory.mkdir()
+    init = b"immutable run init"
+    (directory / "init.mp4").write_bytes(init)
+    file = _file_row(37)
+    file.update(
+        directory=str(directory),
+        path=str(directory / "37.m4s"),
+        hls_init_hash=hashlib.sha256(init).hexdigest(),
+    )
+    alembic_runner.insert_into("files", [file])
+    alembic_runner.insert_into(
+        "file_locations",
+        [
+            {
+                "file_id": 37,
+                "tier_id": 0,
+                "tier_path": file["tier_path"],
+                "path": file["path"],
+                "directory": file["directory"],
+                "filename": "37.m4s",
+                "size": 10,
+                "state": "available",
+            }
+        ],
+    )
+    with alembic_engine.begin() as connection:
+        before = connection.execute(
+            text("SELECT id,file_key,path,orig_ctime FROM files")
+        ).one()
+    alembic_runner.migrate_up_to("42e4f21a7b90")
+    with alembic_engine.begin() as connection:
+        assert (
+            connection.execute(
+                text("SELECT id,file_key,path,orig_ctime FROM files")
+            ).one()
+            == before
+        )
+        assert connection.execute(
+            text("SELECT path,state FROM file_locations")
+        ).one() == (file["path"], "available")
+        assert "hls_init_hash" not in {
+            c["name"] for c in inspect(connection).get_columns("files")
+        }
+    assert (directory / "init.mp4").read_bytes() == init
+
+
+def test_run_init_upgrade_rejects_mismatched_media(alembic_runner, tmp_path):
+    """An upgrade must not discard an association its plain init cannot satisfy."""
+
+    alembic_runner.migrate_up_to("0d7a91c6e482")
+    directory = tmp_path / "20261201T000000.000000Z-123456789abc"
+    directory.mkdir()
+    (directory / "init.mp4").write_bytes(b"different init")
+    file = _file_row(38)
+    file.update(
+        directory=str(directory),
+        path=str(directory / "38.m4s"),
+        hls_init_hash=hashlib.sha256(b"expected init").hexdigest(),
+    )
+    alembic_runner.insert_into("files", [file])
+    alembic_runner.insert_into(
+        "file_locations",
+        [
+            {
+                "file_id": 38,
+                "tier_id": 0,
+                "tier_path": file["tier_path"],
+                "path": file["path"],
+                "directory": file["directory"],
+                "filename": "38.m4s",
+                "size": 10,
+                "state": "available",
+            }
+        ],
+    )
+    with pytest.raises(RuntimeError, match="Convert mixed or mismatched"):
+        alembic_runner.migrate_up_to("42e4f21a7b90")

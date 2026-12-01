@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import errno
-import hashlib
 import logging
 import os
 import shutil
@@ -139,7 +138,7 @@ class MoveCallbackSession:
         self.execute_count += 1
         if self.execute_count == 1:
             return MoveCallbackScalarResult(
-                MagicMock(orig_ctime=utcnow(), duration=1.0, hls_init_hash=None)
+                MagicMock(orig_ctime=utcnow(), duration=1.0)
             )
         return MoveCallbackRowcountResult()
 
@@ -355,14 +354,14 @@ def test_move_file_skips_segment_move_when_init_sidecar_missing() -> None:
     assert dst not in storage.temporary_files_meta
 
 
-def test_move_file_copies_hashed_init_sidecar() -> None:
-    """A segment with hls_init_hash should copy the matching init sidecar."""
+def test_move_file_copies_run_init() -> None:
+    """A segment is promoted only after its init is copied."""
     src = "/tier1/segments/camera/1.m4s"
     dst = "/tier2/segments/camera/1.m4s"
     session = MoveCallbackSession()
     session.execute = MagicMock(
         return_value=MoveCallbackScalarResult(
-            MagicMock(orig_ctime=utcnow(), duration=1.0, hls_init_hash="abc123")
+            MagicMock(orig_ctime=utcnow(), duration=1.0)
         )
     )
     storage = MagicMock()
@@ -384,8 +383,8 @@ def test_move_file_copies_hashed_init_sidecar() -> None:
 
     copy_call = storage.tier_check_worker_send_command.call_args_list[0]
     assert isinstance(copy_call.args[0], DataItemCopyFile)
-    assert copy_call.args[0].src == "/tier1/segments/camera/init-abc123.mp4"
-    assert copy_call.args[0].dst == "/tier2/segments/camera/init-abc123.mp4"
+    assert copy_call.args[0].src == "/tier1/segments/camera/init.mp4"
+    assert copy_call.args[0].dst == "/tier2/segments/camera/init.mp4"
 
 
 @patch("viseron.components.storage.tier_handler.delete_file")
@@ -1991,8 +1990,7 @@ def test_published_segment_recovery_uses_database_paths_without_archive_scan(
     dst.parent.mkdir(parents=True)
     src.write_bytes(b"verified camera segment")
     init_bytes = b"matching init"
-    init_hash = hashlib.sha256(init_bytes).hexdigest()
-    source_init = src.parent / f"init-{init_hash}.mp4"
+    source_init = src.parent / "init.mp4"
     source_init.write_bytes(init_bytes)
     published = upsert_file_at_location(
         db_storage.get_session,
@@ -2003,7 +2001,6 @@ def test_published_segment_recovery_uses_database_paths_without_archive_scan(
         str(ram),
         str(src),
         duration=5.0,
-        hls_init_hash=init_hash,
     )
     assert published is not None
     db_storage.camera_tier_handlers = {}
@@ -2050,8 +2047,7 @@ def test_published_segment_recovery_uses_database_paths_without_archive_scan(
     with db_storage.get_session() as session:
         file = session.get(Files, published.file_id)
         assert file.duration == 5.0
-        assert file.hls_init_hash == init_hash
-        assert (dst.parent / f"init-{init_hash}.mp4").read_bytes() == init_bytes
+        assert (dst.parent / "init.mp4").read_bytes() == init_bytes
         assert file.tier_id == 1
 
 

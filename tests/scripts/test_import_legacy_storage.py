@@ -21,6 +21,11 @@ def merge_session(db_session):
         copy_engine = create_engine(engine.url.set(database="legacy_test_merge_copy"))
         try:
             Base.metadata.create_all(copy_engine)
+            # This utility targets the frozen pre-conversion schema.
+            with copy_engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "ALTER TABLE files ADD COLUMN hls_init_hash text"
+                )
             with Session(copy_engine) as session:
                 yield session
         finally:
