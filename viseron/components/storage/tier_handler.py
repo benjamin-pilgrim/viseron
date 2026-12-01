@@ -871,6 +871,7 @@ class SegmentsTierHandler(TierHandler):
             continuous_lookback_seconds=self._camera.recorder.lookback,
             size_percentages=dict(self._size_percentages),
             size_path=self._path,
+            tier_root=self._tier.path,
             promote_after=self._tier.promote_after,
             promotion_cutoff=cutoff,
             promotion_targets=targets,

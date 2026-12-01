@@ -11,7 +11,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import scoped_session, sessionmaker
 
 from viseron.components.storage.const import ENGINE
@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 FILE_LOCK_SHARDS = 256
+STARTUP_LOCATION_BATCH_SIZE = 128
 
 # Upper bound on the schedule windows the fast-path gate resolves before giving
 # up and letting the full check decide.
@@ -113,12 +114,101 @@ class Worker:
             sessionmaker(bind=ENGINE)
         )
         self._last_call: dict[str, float] = {}
+        self._startup_locations: dict[tuple[str, str], tuple[int, int] | None] = {}
         self._check_locks: dict[str, threading.Lock] = {}
         self._checks_in_progress: dict[str, bool] = {}
         # Multiple worker threads can dequeue move/delete jobs for the same source.
         # Serialize by source path, but use fixed shards so segment filenames do not
         # leave an unbounded lock dictionary in long-running processes.
         self._file_locks = [threading.Lock() for _ in range(FILE_LOCK_SHARDS)]
+
+    def _reconcile_startup_locations(self, item: DataItem) -> None:
+        """Reconcile indexed first-tier segments once, in bounded batches.
+
+        RAM contents disappear on reboot without filesystem delete events. Do not
+        let those stale copies repeatedly enter promotion ahead of new footage.
+        Other tiers are deliberately excluded: this is not an archive tree scan.
+        """
+        if (
+            item.tier_id != 0
+            or item.category != "recorder"
+            or "segments" not in item.subcategories
+            or not item.tier_root
+        ):
+            return
+        root = os.path.normpath(item.tier_root)
+        key = (item.camera_identifier, root)
+        if key in self._startup_locations and self._startup_locations[key] is None:
+            return
+        try:
+            raise_if_directory_unavailable(root)
+        except OSError:
+            return
+
+        with self._get_session() as session:
+            owned = (
+                Files.camera_identifier == item.camera_identifier,
+                Files.category == "recorder",
+                Files.subcategory == "segments",
+                FileLocations.tier_id == 0,
+                FileLocations.state == FileLocationState.AVAILABLE.value,
+                func.rtrim(FileLocations.tier_path, "/") == root.rstrip("/"),
+            )
+            progress = self._startup_locations.get(key)
+            if progress is None:
+                upper_id = (
+                    session.scalar(
+                        select(func.max(FileLocations.id))
+                        .join(Files, Files.id == FileLocations.file_id)
+                        .where(*owned)
+                    )
+                    or 0
+                )
+                progress = (0, upper_id)
+            last_id, upper_id = progress
+            rows = session.execute(
+                select(FileLocations.id, FileLocations.path)
+                .join(Files, Files.id == FileLocations.file_id)
+                .where(*owned, FileLocations.id > last_id, FileLocations.id <= upper_id)
+                .order_by(FileLocations.id)
+                .limit(STARTUP_LOCATION_BATCH_SIZE)
+            ).all()
+            missing = []
+            retry = False
+            for row in rows:
+                try:
+                    if not path_exists(row.path):
+                        missing.append(row.id)
+                except OSError:
+                    # An I/O error is not evidence of deletion. Revisit this
+                    # bounded batch on the next tier check instead of scanning on.
+                    retry = True
+            if missing:
+                try:
+                    raise_if_directory_unavailable(root)
+                except OSError:
+                    return
+                session.execute(
+                    update(FileLocations)
+                    .where(
+                        FileLocations.id.in_(missing),
+                        FileLocations.state == FileLocationState.AVAILABLE.value,
+                    )
+                    .values(state=FileLocationState.UNAVAILABLE.value)
+                )
+                session.commit()
+                LOGGER.info(
+                    "Startup reconciliation marked %s missing first-tier "
+                    "segment locations unavailable for %s",
+                    len(missing),
+                    item.camera_identifier,
+                )
+            if retry:
+                self._startup_locations[key] = progress
+            elif len(rows) == STARTUP_LOCATION_BATCH_SIZE:
+                self._startup_locations[key] = (rows[-1].id, upper_id)
+            else:
+                self._startup_locations[key] = None
 
     def _file_lock(self, path: str) -> threading.Lock:
         """Return a lock for a file operation path."""
@@ -355,6 +445,7 @@ class Worker:
             self._checks_in_progress[item.camera_identifier] = True
 
         try:
+            self._reconcile_startup_locations(item)
             if item.size_percentages:
                 if item.size_path is None:
                     raise ValueError("Percentage retention requires a capacity path")

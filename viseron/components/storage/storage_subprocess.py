@@ -75,6 +75,7 @@ class DataItem:
     force: bool = False
     size_percentages: dict[str, float] = field(default_factory=dict)
     size_path: str | None = None
+    tier_root: str | None = None
     promote_after: int | None = None
     promotion_cutoff: datetime.datetime | None = None
     promotion_targets: dict[str, tuple[int, str]] = field(default_factory=dict)

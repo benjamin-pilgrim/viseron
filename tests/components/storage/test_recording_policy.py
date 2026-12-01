@@ -1,16 +1,19 @@
 """Exercise bounded promotion and emergency eviction through the storage worker."""
 
 import datetime
+import errno
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from viseron.components.storage.config import RecorderTier
 from viseron.components.storage.check_tier import Worker
 from viseron.components.storage.files import upsert_file_at_location
-from viseron.components.storage.models import Recordings
+from viseron.components.storage.models import FileLocations, Files, Recordings
 from viseron.components.storage.storage_subprocess import (
     DataItem,
     DataItemDeleteFile,
@@ -39,6 +42,7 @@ def check_item(root, destination):
         files_enabled=False,
     )
     item.size_path = str(root)
+    item.tier_root = str(root)
     item.promote_after = 0
     item.promotion_cutoff = None
     item.promotion_targets = {
@@ -298,13 +302,16 @@ def test_policy_poll_does_not_starve_normal_retention():
     assert observed == [normal]
 
 
+@pytest.mark.parametrize("lost_ram_copy", [False, True])
 def test_handler_passes_percentages_and_applies_verified_batch(
-    get_db_session, tmp_path, vis
+    get_db_session, tmp_path, vis, lost_ram_copy
 ):
     """Actual tier handlers forward via verified worker results and stable file IDs."""
 
     ram, nas = tmp_path / "ram", tmp_path / "nas"
     nas.mkdir()
+    if lost_ram_copy:
+        add_segment(get_db_session, ram, "lost-before-reboot", age=300).unlink()
     path = add_segment(get_db_session, ram, "old")
     (path.parent / "init.mp4").write_bytes(b"matching init")
     camera = MockCamera(identifier="camera")
@@ -472,3 +479,116 @@ def test_prompt_promotion_includes_closed_event_assets(
         (str(assets[0][0]), "thumbnails"),
         (str(assets[1][0]), "event_clips"),
     ]
+
+
+def test_startup_reconciles_lost_ram_before_promotion(
+    get_db_session, tmp_path, monkeypatch
+):
+    """A reboot-lost RAM copy cannot keep retrying ahead of newer footage."""
+    ram, nas = tmp_path / "ram", tmp_path / "nas"
+    lost = add_segment(get_db_session, ram, "lost", age=300)
+    fresh = add_segment(get_db_session, ram, "fresh")
+    lost.unlink()
+    set_space(monkeypatch, ram, nas)
+    item = check_item(ram, nas)
+    item.promotion_cutoff = datetime.datetime.now(datetime.UTC)
+    actions = run_check(get_db_session, item)
+    with get_db_session() as session:
+        states = dict(
+            session.execute(select(FileLocations.path, FileLocations.state)).all()
+        )
+        assert session.query(Files).count() == 2
+    assert states[str(lost)] == "unavailable"
+    assert states[str(fresh)] == "available"
+    assert [action.src for action in actions] == [str(fresh)]
+    assert fresh.exists()
+
+
+@pytest.mark.parametrize("failure", ["offline_root", "file_io_error"])
+def test_startup_reconciliation_preserves_unreachable_locations(
+    get_db_session, tmp_path, monkeypatch, failure
+):
+    """A storage outage is not evidence that an indexed file is missing."""
+    ram, nas = tmp_path / "ram", tmp_path / "nas"
+    path = add_segment(get_db_session, ram, "old")
+    set_space(monkeypatch, ram, nas)
+    original_stat = os.stat
+
+    def unavailable_stat(candidate, *args, **kwargs):
+        if str(candidate) == str(ram if failure == "offline_root" else path):
+            if failure == "offline_root":
+                raise FileNotFoundError(errno.ENOENT, "mount absent", str(candidate))
+            raise OSError(errno.EIO, "storage unavailable", str(candidate))
+        return original_stat(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", unavailable_stat)
+    worker = Worker()
+    worker._get_session = get_db_session
+    item = check_item(ram, nas)
+    worker.work_input(item)
+    assert item.error is None, item.error
+    with get_db_session() as session:
+        assert session.scalar(select(FileLocations.state)) == "available"
+
+    monkeypatch.setattr(os, "stat", original_stat)
+    path.unlink()
+    retry = check_item(ram, nas)
+    worker.work_input(retry)
+    assert retry.error is None, retry.error
+    with get_db_session() as session:
+        assert session.scalar(select(FileLocations.state)) == "unavailable"
+
+
+def test_startup_reconciliation_is_bounded_and_does_not_probe_archive(
+    get_db_session, tmp_path, monkeypatch
+):
+    """Each check makes bounded progress without scanning historical NAS media."""
+    ram, nas = tmp_path / "ram", tmp_path / "nas"
+    paths = [add_segment(get_db_session, ram, str(i)) for i in range(5)]
+    for path in paths:
+        path.unlink()
+    archive = nas / "segments" / "camera" / "historic.m4s"
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b"archived footage")
+    upsert_file_at_location(
+        get_db_session,
+        "camera",
+        "recorder",
+        "segments",
+        1,
+        str(nas),
+        str(archive),
+        orig_ctime=datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=2),
+        duration=5,
+    )
+    set_space(monkeypatch, ram, nas)
+    monkeypatch.setattr(
+        "viseron.components.storage.check_tier.STARTUP_LOCATION_BATCH_SIZE", 2
+    )
+    stat = os.stat
+    probes = []
+
+    def observed_stat(path, *args, **kwargs):
+        assert str(path) != str(archive), "Startup must not probe archive media"
+        if str(path) in {str(p) for p in paths}:
+            probes.append(str(path))
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", observed_stat)
+    worker = Worker()
+    worker._get_session = get_db_session
+    for expected_missing in (2, 4, 5, 5):
+        before = len(probes)
+        item = check_item(ram, nas)
+        worker.work_input(item)
+        assert item.error is None, item.error
+        assert len(probes) - before <= 2
+        with get_db_session() as session:
+            states = dict(
+                session.execute(select(FileLocations.path, FileLocations.state)).all()
+            )
+        assert (
+            sum(state == "unavailable" for state in states.values()) == expected_missing
+        )
+        assert states[str(archive)] == "available"
+    assert len(probes) == 5, "Completed startup checks must not repeatedly scan RAM"

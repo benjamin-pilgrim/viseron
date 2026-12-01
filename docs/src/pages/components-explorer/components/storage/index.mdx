@@ -150,6 +150,14 @@ or incomplete footage. Metadata-only directories from stopped runs are reclaimed
 from staging and the first recording tier. Media, partial output and unknown files
 are retained for recovery.
 
+After a restart, Viseron checks indexed first-tier recording segments in bounded
+batches. Copies confirmed missing from an accessible first tier are marked
+unavailable, so RAM footage lost during a reboot does not keep retrying ahead of
+new recordings. Logical recording metadata and copies on other tiers are retained.
+Filesystem I/O errors and an unavailable tier do not establish that a file is
+missing. This check does not enumerate the NAS archive. RAM-only footage lost at
+reboot cannot be recovered by database reconciliation.
+
 ### Percentage limits and promotion batches
 
 Recorder tiers accept `percent` under `continuous` and `events`, in either
